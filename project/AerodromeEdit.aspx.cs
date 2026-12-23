@@ -1,6 +1,6 @@
 ﻿using System;
 using System.Data.SqlClient;
-using System.Web.UI.WebControls;   // <-- нужно для ValidationSummaryDisplayMode
+using System.Web.UI.WebControls;  
 
 namespace ArmInspector
 {
