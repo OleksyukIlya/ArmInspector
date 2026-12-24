@@ -294,3 +294,120 @@ BEGIN
     END
 END;
 GO
+
+CREATE   PROCEDURE sp_report_r1
+    @status       NVARCHAR(20) = NULL,
+    @inspector_id INT          = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT
+        c.certificate_number,
+        a.name AS aerodrome,
+        a.icao_code,
+        i.full_name AS inspector,
+        c.status,
+        c.issue_date,
+        c.expiry_date,
+        DATEDIFF(DAY, CAST(GETDATE() AS DATE), c.expiry_date) AS days_left,
+        (SELECT COUNT(*) FROM nonconformity n
+          WHERE n.inspection_id = c.inspection_id
+            AND n.status IN ('open','in_progress','overdue')) AS open_nc
+    FROM certificate c
+    JOIN inspection ins ON ins.id = c.inspection_id
+    JOIN aerodrome a ON a.id = ins.aerodrome_id
+    JOIN inspector i ON i.id = ins.inspector_id
+    WHERE
+        (
+            (@status IS NULL AND c.status IN ('submitted','under_review','issued','suspended'))
+            OR (@status IS NOT NULL AND c.status = @status)
+        )
+        AND (@inspector_id IS NULL OR ins.inspector_id = @inspector_id)
+    ORDER BY c.expiry_date;
+END;
+
+GO
+CREATE   PROCEDURE sp_report_r2
+    @date_from   DATE         = NULL,
+    @date_to     DATE         = NULL,
+    @category    NVARCHAR(5)  = NULL,
+    @min_count   INT          = 1
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT
+        a.name AS aerodrome,
+        a.icao_code,
+        a.category,
+        COUNT(DISTINCT ins.id) AS inspections_count,
+        COUNT(DISTINCT c.id)   AS certificates_count,
+        SUM(CASE WHEN c.status = 'issued' THEN 1 ELSE 0 END) AS issued_count,
+        SUM(CASE WHEN n.status IN ('open','in_progress','overdue') THEN 1 ELSE 0 END) AS open_nc
+    FROM aerodrome a
+    LEFT JOIN inspection ins ON ins.aerodrome_id = a.id
+        AND (@date_from IS NULL OR ins.inspection_date >= @date_from)
+        AND (@date_to   IS NULL OR ins.inspection_date <= @date_to)
+    LEFT JOIN certificate c ON c.inspection_id = ins.id
+    LEFT JOIN nonconformity n ON n.inspection_id = ins.id
+    WHERE (@category IS NULL OR a.category = @category)
+    GROUP BY a.name, a.icao_code, a.category
+    HAVING COUNT(DISTINCT ins.id) >= @min_count
+    ORDER BY a.name;
+END;
+
+GO
+
+CREATE   PROCEDURE sp_report_r3
+    @control_date DATE         = NULL,
+    @threshold    INT          = 30,
+    @severity     NVARCHAR(10) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET @control_date = ISNULL(@control_date, CAST(GETDATE() AS DATE));
+
+    -- Часть 1: истекающие сертификаты
+    SELECT
+        'CERT' AS kind,
+        c.certificate_number AS doc_number,
+        a.name AS aerodrome,
+        a.icao_code,
+        CAST(NULL AS NVARCHAR(50)) AS equipment,
+        c.status,
+        c.expiry_date AS base_date,
+        DATEDIFF(DAY, @control_date, c.expiry_date) AS days_overdue,
+        'Истекающий сертификат' AS reason
+    FROM certificate c
+    JOIN inspection ins ON ins.id = c.inspection_id
+    JOIN aerodrome a ON a.id = ins.aerodrome_id
+    WHERE c.status IN ('issued','suspended')
+      AND DATEDIFF(DAY, @control_date, c.expiry_date) BETWEEN 0 AND @threshold
+
+    UNION ALL
+
+    -- Часть 2: просроченные несоответствия
+    SELECT
+        'NC' AS kind,
+        CAST(n.id AS NVARCHAR(50)) AS doc_number,
+        a.name AS aerodrome,
+        a.icao_code,
+        e.designation AS equipment,
+        n.status,
+        n.due_date AS base_date,
+        DATEDIFF(DAY, n.due_date, @control_date) AS days_overdue,
+        'Просроченное несоответствие: ' + n.description AS reason
+    FROM nonconformity n
+    JOIN inspection ins ON ins.id = n.inspection_id
+    JOIN aerodrome a ON a.id = ins.aerodrome_id
+    LEFT JOIN light_equipment e ON e.id = n.equipment_id
+    WHERE n.due_date IS NOT NULL
+      AND n.due_date < @control_date
+      AND n.status NOT IN ('closed','resolved')
+      AND (@severity IS NULL OR n.severity = @severity)
+    ORDER BY days_overdue DESC;
+END;
+
+GO
+
